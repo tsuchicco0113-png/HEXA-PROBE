@@ -711,6 +711,8 @@ LIRC_PULSE, LIRC_TIMEOUT, LIRC_OVERFLOW = 0x01000000, 0x03000000, 0x04000000
 
 LIRC_GET_FEATURES = 0x80046900           # _IOR('i', 0, __u32)
 LIRC_CAN_REC_MODE2 = 0x00040000
+LIRC_CAN_SEND_PULSE = 0x00000002
+LIRC_SET_SEND_CARRIER = 0x40046913       # _IOW('i', 0x13, __u32)
 
 
 def lirc_features(dev):
@@ -744,6 +746,41 @@ def ir_device():
     return None
 
 
+def ir_tx_device():
+    """送信できる lirc (CPZ は lirc0 = GPIO12 の IR LED)"""
+    devs = sorted(glob.glob("/dev/lirc*"), key=lambda d: int(re.sub(r"\D", "", d) or 0))
+    for d in devs:
+        f = lirc_features(d)
+        if f is not None and f & LIRC_CAN_SEND_PULSE:
+            return d
+    return None
+
+
+def ir_frames_ms(frames):
+    """送信にかかる時間 (ms) の目安"""
+    return sum(sum(f["durs"]) / 1000 + (f.get("gap") or 0) for f in frames)
+
+
+def ir_send(dev, frames, carrier=38000):
+    """覚えた信号をそのまま出す。frames = [{"gap": 前のフレームからの空白 ms, "durs": [µs...]}]
+    gpio-ir-tx は write() が送り終わるまで戻らない"""
+    fd = os.open(dev, os.O_WRONLY)
+    try:
+        try:
+            fcntl.ioctl(fd, LIRC_SET_SEND_CARRIER, struct.pack("<I", int(carrier)))
+        except OSError:
+            pass                                    # 搬送波を変えられない送信機もある
+        for i, f in enumerate(frames):
+            durs = [max(1, int(v)) for v in f["durs"]]
+            if len(durs) % 2 == 0:
+                durs = durs[:-1]                    # パルスで終わる (奇数個) 決まり
+            if i:
+                time.sleep(max(0.005, min(0.2, (f.get("gap") or 30) / 1000)))
+            os.write(fd, struct.pack(f"<{len(durs)}I", *durs))
+    finally:
+        os.close(fd)
+
+
 class IrReader(Worker):
     kind = "ir"
     GAP = 12000                    # µs 以上の空白でフレームの区切り
@@ -754,6 +791,7 @@ class IrReader(Worker):
 
     def run(self):
         frame, last = [], time.time()
+        self.gap = None                # 今組み立て中のフレームの前の空白 (µs)。None = 押し始め
         buf = b""
         while not self.stop_ev.is_set():
             r, _, _ = select.select([self.fd], [], [], 0.04)
@@ -762,6 +800,7 @@ class IrReader(Worker):
                 if frame and now - last > 0.08:
                     self.flush(frame)
                     frame = []
+                    self.gap = None
                 continue
             try:
                 buf += os.read(self.fd, 4096)
@@ -787,6 +826,7 @@ class IrReader(Worker):
                     if val >= self.GAP:
                         self.flush(frame)
                         frame = []
+                        self.gap = val if val < 200000 else None     # 次のフレームまでの空白
                     elif len(frame) % 2 == 1:
                         frame.append(val)
                     else:
@@ -794,13 +834,14 @@ class IrReader(Worker):
                 elif typ in (LIRC_TIMEOUT, LIRC_OVERFLOW) and frame:
                     self.flush(frame)
                     frame = []
+                    self.gap = None
             buf = buf[n * 4:]
 
     def flush(self, frame):
         if len(frame) % 2 == 0:
             frame = frame[:-1]
         if len(frame) >= 3:
-            self.q.put(("frame", list(frame), time.time()))
+            self.q.put(("frame", list(frame), time.time(), self.gap))
 
     def close(self):
         try:
@@ -1211,7 +1252,12 @@ class FakeIr(FakeWorker):
                 for i in range(8):
                     d += [t, 3 * t if byte >> i & 1 else t]
             return d + [t]
-        self.script = [(0.2, ("frame", nec(0x00, 0x45), 0)), (0.35, ("frame", [9000, 2250, 560], 0)),
-                       (0.45, ("frame", [9000, 2250, 560], 0)),
-                       (0.8, ("frame", aeha([0x02, 0x20, 0xE0, 0x04, 0x00, 0x00, 0x00, 0x06]), 0)),
-                       (1.2, ("frame", nec(0x40, 0x12), 0)), (1.5, ("frame", [3200, 800, 600, 900, 600], 0))]
+        dk1 = [0x11, 0xDA, 0x27, 0x00, 0x02, 0x00, 0x00, 0x14]
+        dk2 = [0x11, 0xDA, 0x27, 0x00, 0x00, 0x39, 0x32, 0x00, 0xA0, 0x00, 0x00, 0x06, 0x60, 0x00, 0x00,
+               0xC1, 0x80, 0x00, 0x2A]
+        self.script = [(0.2, ("frame", nec(0x00, 0x45), 0, None)), (0.35, ("frame", [9000, 2250, 560], 0, 40000)),
+                       (0.45, ("frame", [9000, 2250, 560], 0, 98000)),
+                       (0.8, ("frame", aeha([0x02, 0x20, 0xE0, 0x04, 0x00, 0x00, 0x00, 0x06]), 0, None)),
+                       (1.2, ("frame", nec(0x40, 0x12), 0, None)), (1.5, ("frame", [3200, 800, 600, 900, 600], 0, None)),
+                       (1.8, ("frame", [425, 425] * 5 + [425], 0, None)),          # ダイキンの前置き
+                       (1.83, ("frame", aeha(dk1), 0, 25300)), (1.9, ("frame", aeha(dk2), 0, 34800))]

@@ -65,15 +65,23 @@ else
 fi
 
 if [ "$1" = "--ir" ]; then
-  echo "== 赤外線の受信 (GPIO13 / gpio-ir)"
+  echo "== 赤外線の受信 GPIO13 / 送信 GPIO12 (gpio-ir / gpio-ir-tx)"
   CFG=/boot/firmware/config.txt
   [ -f "$CFG" ] || CFG=/boot/config.txt
-  if grep -qs "^dtoverlay=gpio-ir" "$CFG"; then
-    echo "   すでに有効です ($CFG)"
+  if grep -qsE "^dtoverlay=gpio-ir(,|$)" "$CFG"; then
+    echo "   受信: すでに有効です ($CFG)"
   else
     sudo cp "$CFG" "$CFG.hexaprobe.bak"
     printf '\n# HEXA PROBE: IR receiver (G13_IR_RX)\ndtoverlay=gpio-ir,gpio_pin=13\n' | sudo tee -a "$CFG" >/dev/null
-    echo "   $CFG に追加しました (元は $CFG.hexaprobe.bak)"
+    echo "   受信: $CFG に追加しました (元は $CFG.hexaprobe.bak)"
+    NEED_REBOOT=1
+  fi
+  if grep -qs "^dtoverlay=gpio-ir-tx" "$CFG"; then
+    echo "   送信: すでに有効です"
+  else
+    [ -f "$CFG.hexaprobe.bak" ] || sudo cp "$CFG" "$CFG.hexaprobe.bak"
+    printf '# HEXA PROBE: IR LED (G12_IR_TX)\ndtoverlay=gpio-ir-tx,gpio_pin=12\n' | sudo tee -a "$CFG" >/dev/null
+    echo "   送信: $CFG に追加しました"
     NEED_REBOOT=1
   fi
 fi

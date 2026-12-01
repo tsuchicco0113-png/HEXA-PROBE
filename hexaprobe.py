@@ -27,6 +27,7 @@ import select
 import signal
 import struct
 import sys
+import threading
 import time
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
@@ -34,7 +35,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hp_backends as B  # noqa: E402
 
-VERSION = "0.2.12"
+VERSION = "0.2.13"
 LCD_W, LCD_H = 320, 170
 TOP_H, BOT_H = 18, 16
 BY0, BY1 = TOP_H + 2, LCD_H - BOT_H - 2          # 本文の上下
@@ -70,7 +71,10 @@ K_ESC, K_BS, K_TAB, K_ENTER, K_SPACE = 1, 14, 15, 28, 57
 K_UP, K_LEFT, K_RIGHT, K_DOWN = 103, 105, 106, 108
 DIGITS = {2: "1", 3: "2", 4: "3", 5: "4", 6: "5", 7: "6", 8: "7", 9: "8", 10: "9", 11: "0"}
 LETTERS = {33: "f", 45: "x", 44: "z", 46: "c", 19: "r", 16: "q", 31: "s", 38: "l", 35: "h", 48: "b",
-           34: "g", 20: "t", 18: "e", 32: "d"}
+           34: "g", 20: "t", 18: "e", 32: "d", 30: "a", 17: "w", 21: "y", 22: "u", 23: "i", 24: "o",
+           25: "p", 36: "j", 37: "k", 47: "v", 49: "n", 50: "m"}
+SYMBOLS = {12: "-", 52: ".", 13: "="}
+K_SHIFT = (42, 54)
 ACTIONS = {K_UP: "UP", K_DOWN: "DOWN", K_LEFT: "LEFT", K_RIGHT: "RIGHT", K_TAB: "TAB",
            K_ENTER: "ENTER", K_ESC: "ESC", K_BS: "BS", K_SPACE: "SPACE"}
 LETTER_NAV = {"f": "UP", "x": "DOWN", "z": "LEFT", "c": "RIGHT"}
@@ -87,6 +91,9 @@ class Keys:
                 raise SystemExit("キーボードが使用中です (ほかのアプリが起動中)")
             raise
 
+    text_mode = False               # 名前の入力中: f/x/z/c も文字として返す
+    shift = False
+
     def _raw(self, timeout):
         r, _, _ = select.select([self.fd], [], [], timeout)
         if not r:
@@ -98,7 +105,11 @@ class Keys:
         out = []
         for i in range(0, len(data) - EV_SIZE + 1, EV_SIZE):
             _, _, etype, code, value = struct.unpack(EV_FMT, data[i:i + EV_SIZE])
-            if etype == 1 and value in (1, 2):            # 押した + 押しっぱなし (スクロール用)
+            if etype != 1:
+                continue
+            if code in K_SHIFT:
+                self.shift = value != 0
+            elif value in (1, 2):                     # 押した + 押しっぱなし (スクロール用)
                 out.append(code)
         return out
 
@@ -109,9 +120,15 @@ class Keys:
                 ev.append(("ACT", ACTIONS[code]))
             elif code in DIGITS:
                 ev.append(("CHAR", DIGITS[code]))
+            elif code in SYMBOLS and self.text_mode:
+                ch = SYMBOLS[code]
+                ev.append(("CHAR", {"-": "_"}.get(ch, ch) if self.shift else ch))
             elif code in LETTERS:
                 ch = LETTERS[code]
-                ev.append(("ACT", LETTER_NAV[ch]) if ch in LETTER_NAV else ("CHAR", ch))
+                if self.text_mode:
+                    ev.append(("CHAR", ch.upper() if self.shift else ch))
+                else:
+                    ev.append(("ACT", LETTER_NAV[ch]) if ch in LETTER_NAV else ("CHAR", ch))
         return ev
 
     def flush(self, sec=0.4):
@@ -1418,16 +1435,11 @@ class I2cView(View):
 
 # ================================================================ 6 IR
 class IrView(View):
+    """受信 (リモコン → CPZ) と、覚えた信号の送信 (CPZ → 機器)。
+    TAB で 受信 ⇔ ライブラリ。受信で S = 覚える (グループ → 名前)"""
     key, name = "ir", "IR"
-
-    def link(self):
-        if not self.worker:
-            return "IN", REC, "受光部がありません", False
-        lit = time.time() - self.worker.last_ev < 0.4
-        dev = os.path.basename(self.dev or "")
-        if lit:
-            return "IN", OK, f"受信中   リモコン → 受光部 ({dev})", True
-        return "IN", OK, f"待っています — 受光部 {dev} (GPIO13)   リモコン → CPZ", False
+    PRESS = 0.5                   # この秒数以内に空白付きで続いたフレームは同じ1回の押下 (ダイキンは3フレーム)
+    MAXF = 8                      # 1回の押下で覚えるフレーム数の上限 (押しっぱなしのリピート対策)
 
     def __init__(self, app):
         super().__init__(app)
@@ -1436,9 +1448,70 @@ class IrView(View):
         self.sel = 0
         self.detail = None
         self.dev = None
+        self.tx = None
+        self.mode = "rx"          # rx / lib
+        self.lib = {"groups": []}
+        self.path = os.path.join("/tmp/hexaprobe-sim" if app.sim else CFGDIR, "ir.json")
+        self.gsel = self.bsel = 0
+        self.group = None         # 開いているグループの番号 (None = グループ一覧)
+        self.inp = None           # 名前入力 {"title", "text", "ok"}
+        self.pick = None          # 選択 {"title", "items", "sel", "ok"}
+        self.armed = None         # 削除の確認 (もう一度 BS)
+        self.sending = None       # (名前, 終わる時刻)
+        self.mute = 0.0           # 自分の送信を受信しないように
+
+    @property
+    def typing(self):
+        return self.inp is not None
+
+    # ---------------------------------------------------------------- ライブラリ (~/.config/hexaprobe/ir.json)
+    def load(self):
+        try:
+            with open(self.path) as f:
+                lib = json.load(f)
+            if isinstance(lib.get("groups"), list):
+                self.lib = lib
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def save(self):
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.lib, f, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp, self.path)
+        except OSError as e:
+            self.app.say(f"保存できません: {e.strerror or e}", 4)
+
+    def groups(self):
+        return self.lib["groups"]
+
+    def buttons(self):
+        g = self.groups()
+        return g[self.group]["buttons"] if self.group is not None and self.group < len(g) else []
+
+    # ---------------------------------------------------------------- 状態
+    def link(self):
+        now = time.time()
+        if self.sending and now < self.sending[1] + 0.3:
+            return "OUT", YEL, f"送信中  {self.sending[0]}   CPZ → 機器 ({os.path.basename(self.tx or '')})", True
+        if self.mode == "lib":
+            if not self.tx:
+                return "OUT", REC, "送信機がありません — sh install.sh --ir → 再起動", False
+            return "OUT", OK, f"送れます — {os.path.basename(self.tx)} (GPIO12)   CPZ の先を機器に向けてね", False
+        if not self.worker:
+            return "IN", REC, "受光部がありません", False
+        lit = now - self.worker.last_ev < 0.4
+        dev = os.path.basename(self.dev or "")
+        if lit:
+            return "IN", OK, f"受信中   リモコン → 受光部 ({dev})", True
+        return "IN", OK, f"待っています — 受光部 {dev} (GPIO13)   リモコン → CPZ", False
 
     def enter(self):
-        self.dev = B.ir_device() if not self.app.sim else "/dev/lirc0"
+        self.load()
+        self.tx = B.ir_tx_device() if not self.app.sim else "/dev/lirc0"
+        self.dev = B.ir_device() if not self.app.sim else "/dev/lirc1"
         if not self.dev:
             return
         try:
@@ -1453,9 +1526,9 @@ class IrView(View):
         super().leave()
 
     def tick(self):
+        dirty = bool(self.sending and time.time() < self.sending[1] + 0.5)
         if not self.worker:
-            return False
-        dirty = False
+            return dirty
         for ev in self.worker.events():
             dirty = True
             if ev[0] == "error":
@@ -1464,29 +1537,147 @@ class IrView(View):
             if ev[0] != "frame":
                 continue
             durs, now = ev[1], time.time()
+            if now < self.mute:                   # 自分の送信のこだま
+                continue
+            gap = ev[3] if len(ev) > 3 else None
             proto, text, key = B.decode_ir(durs)
             top = self.hist[0] if self.hist else None
+            inpress = top is not None and gap is not None and now - top["t"] < self.PRESS
+            if inpress and len(top["frames"]) < self.MAXF:
+                top["frames"].append({"gap": round(gap / 1000, 1), "durs": durs})
             if top and now - top["t"] < 0.6 and (key == top["key"] or
                                                  (text == "リピート" and proto == top["proto"])):
                 top["n"] += 1
                 top["t"] = now
                 continue
+            if inpress:                           # 1回の押下の続き (エアコンの2枚目など) → 長い方を見出しに
+                top["t"] = now
+                if len(durs) > len(top["durs"]):
+                    top.update(proto=proto, text=text, key=key, durs=durs)
+                self.log(f"  +{gap / 1000:.1f}ms  {proto}  {text}  raw {' '.join(map(str, durs))}")
+                continue
             self.hist.insert(0, {"t": now, "t0": now, "proto": proto, "text": text, "key": key, "n": 1,
-                                 "durs": durs})
+                                 "durs": durs, "frames": [{"gap": 0, "durs": durs}]})
             self.hist = self.hist[:60]
             self.sel = 0
             self.log(f"{proto}  {text}  raw {' '.join(map(str, durs))}")
         return dirty
 
     def status(self):
+        if self.mode == "lib":
+            return f"{len(self.groups())}グループ"
         return f"{len(self.hist)}件" if self.dev else "受信機なし"
 
     def help(self):
+        if self.inp:
+            return "英数字で入力  BS:1字消す ENTER:決定 ESC:やめる"
+        if self.pick:
+            return "↑↓:選ぶ ENTER:決定 ESC:やめる"
+        if self.armed:
+            return "もう一度 BS で削除 / ほかのキーでやめる"
         if self.detail is not None:
             return "↑↓:スクロール ESC:一覧へ L:記録"
-        return "↑↓:選ぶ ENTER:生データ BS:消去 L:記録 ESC:戻る"
+        if self.mode == "lib":
+            if self.group is None:
+                return "ENTER:開く N:名前 G:新規 BS:削除 TAB:受信へ"
+            return "ENTER:送信 N:名前 M:移動 U/J:並べ替え BS:削除 ESC:戻る"
+        return "S:覚える ENTER:生データ BS:消去 TAB:ﾗｲﾌﾞﾗﾘ L:記録"
 
+    # ---------------------------------------------------------------- 入力・選択の小窓
+    def ask_name(self, title, text, ok):
+        self.inp = {"title": title, "text": text, "ok": ok}
+
+    def ask_pick(self, title, items, ok, sel=0):
+        self.pick = {"title": title, "items": items, "sel": sel, "ok": ok}
+
+    def key_inp(self, kind, val):
+        p = self.inp
+        if val == "ESC":
+            self.inp = None
+        elif val == "ENTER":
+            t = p["text"].strip()
+            if t:
+                self.inp = None
+                p["ok"](t)
+        elif val == "BS":
+            p["text"] = p["text"][:-1]
+        elif val == "SPACE":
+            p["text"] = (p["text"] + " ")[:24]
+        elif kind == "CHAR" and len(val) == 1:
+            p["text"] = (p["text"] + val)[:24]
+
+    def key_pick(self, val):
+        p = self.pick
+        if val == "ESC":
+            self.pick = None
+        elif val == "UP":
+            p["sel"] = (p["sel"] - 1) % len(p["items"])
+        elif val == "DOWN":
+            p["sel"] = (p["sel"] + 1) % len(p["items"])
+        elif val == "ENTER":
+            self.pick = None
+            p["ok"](p["sel"])
+
+    # ---------------------------------------------------------------- 覚える
+    def learn(self, e):
+        frames = [dict(f) for f in e["frames"]]
+        frames[0]["gap"] = 0
+        btn = {"name": "", "proto": e["proto"], "text": e["text"],
+               "carrier": 40000 if e["proto"].startswith("SONY") else 38000, "frames": frames}
+        default = e["text"] if e["text"] not in ("リピート",) else e["proto"]
+        default = " ".join(default.split("  (")[0].split())[:16]
+
+        def to_group(gi):
+            def named(name):
+                btn["name"] = name
+                self.groups()[gi]["buttons"].append(btn)
+                self.save()
+                self.app.say(f"覚えました: {self.groups()[gi]['name']} / {name}")
+                self.log(f"覚えた {self.groups()[gi]['name']} / {name}  {len(frames)}フレーム")
+            self.ask_name(f"ボタンの名前  ({len(frames)}フレーム)", default, named)
+
+        def picked(i):
+            if i < len(self.groups()):
+                return to_group(i)
+
+            def made(name):
+                self.groups().append({"name": name, "buttons": []})
+                to_group(len(self.groups()) - 1)
+            self.ask_name("新しいグループの名前", "", made)
+        items = [f"{g['name']}  ({len(g['buttons'])})" for g in self.groups()] + ["+ 新しいグループ"]
+        self.ask_pick("どのグループに入れる?", items, picked, min(self.gsel, len(items) - 1))
+
+    # ---------------------------------------------------------------- 送る
+    def send(self, b):
+        if not self.tx:
+            self.app.say("送信機がありません (sh install.sh --ir → 再起動)", 4)
+            return
+        dur = B.ir_frames_ms(b["frames"]) / 1000
+        now = time.time()
+        self.sending = (b["name"], now + dur)
+        self.mute = now + dur + 0.3
+        self.log(f"送信 {b['name']}  {b['proto']}  {len(b['frames'])}フレーム")
+        if self.app.sim:
+            return
+
+        def run():
+            try:
+                B.ir_send(self.tx, b["frames"], b.get("carrier", 38000))
+            except OSError as e:
+                self.app.say(f"送れません: {e.strerror or e}", 4)
+        threading.Thread(target=run, daemon=True).start()
+
+    # ---------------------------------------------------------------- キー
     def on_key(self, kind, val):
+        if self.inp:
+            return self.key_inp(kind, val)
+        if self.pick:
+            return self.key_pick(val)
+        if self.armed:
+            act, self.armed = self.armed, None
+            if val == "BS":
+                act()
+            return None
         if self.detail is not None:
             if val in ("ESC", "ENTER"):
                 self.detail = None
@@ -1497,68 +1688,268 @@ class IrView(View):
             elif val == "l":
                 self.toggle_rec()
             return None
+        if val == "l":
+            self.toggle_rec()
+        elif val == "TAB":
+            self.mode = "lib" if self.mode == "rx" else "rx"
+        elif self.mode == "lib":
+            return self.key_lib(val)
+        else:
+            return self.key_rx(val)
+        return None
+
+    def key_rx(self, val):
         if val == "ESC":
             return "back"
         if val == "UP" and self.hist:
             self.sel = (self.sel - 1) % len(self.hist)
         elif val == "DOWN" and self.hist:
             self.sel = (self.sel + 1) % len(self.hist)
+        elif val == "s" and self.hist:
+            self.learn(self.hist[self.sel])
         elif val == "ENTER" and self.hist:
             e = self.hist[self.sel]
             box = LogBox()
             box.add(f"{e['proto']}  {e['text']}", ACC)
-            box.add(f"区間 {len(e['durs'])}  合計 {sum(e['durs']) / 1000:.1f}ms  ×{e['n']}", SUB)
-            row = []
-            for i, v in enumerate(e["durs"]):
-                row.append(("P" if i % 2 == 0 else "S") + str(v))
-                if len(row) == 6:
-                    box.add(" ".join(row), CYAN if i % 2 else FG)
-                    row = []
-            if row:
-                box.add(" ".join(row), CYAN)
+            box.add(f"区間 {len(e['durs'])}  合計 {sum(e['durs']) / 1000:.1f}ms  ×{e['n']}"
+                    f"  {len(e['frames'])}フレーム", SUB)
+            for k, f in enumerate(e["frames"]):
+                if len(e["frames"]) > 1:
+                    box.add(f"-- フレーム{k + 1}" + (f"  (空白 {f['gap']}ms)" if k else ""), YEL)
+                row = []
+                for i, v in enumerate(f["durs"]):
+                    row.append(("P" if i % 2 == 0 else "S") + str(v))
+                    if len(row) == 6:
+                        box.add(" ".join(row), FG)
+                        row = []
+                if row:
+                    box.add(" ".join(row), FG)
             box.back = max(0, len(box.lines) - 10)
             self.detail = box
         elif val == "BS":
             self.hist, self.sel = [], 0
-        elif val == "l":
-            self.toggle_rec()
         return None
+
+    def key_lib(self, val):
+        gs = self.groups()
+        if self.group is None:
+            if val == "ESC":
+                return "back"
+            if val == "UP" and gs:
+                self.gsel = (self.gsel - 1) % len(gs)
+            elif val == "DOWN" and gs:
+                self.gsel = (self.gsel + 1) % len(gs)
+            elif val in ("ENTER", "RIGHT") and gs:
+                self.group, self.bsel = self.gsel, 0
+            elif val == "g":
+                def made(name):
+                    gs.append({"name": name, "buttons": []})
+                    self.gsel = len(gs) - 1
+                    self.save()
+                self.ask_name("新しいグループの名前", "", made)
+            elif val == "n" and gs:
+                g = gs[self.gsel]
+
+                def ren(name):
+                    g["name"] = name
+                    self.save()
+                self.ask_name("グループの名前", g["name"], ren)
+            elif val == "BS" and gs:
+                g = gs[self.gsel]
+
+                def kill():
+                    gs.remove(g)
+                    self.gsel = max(0, min(self.gsel, len(gs) - 1))
+                    self.save()
+                    self.app.say(f"消しました: {g['name']}")
+                self.armed = kill
+                self.app.say(f"「{g['name']}」とボタン{len(g['buttons'])}個を消す? もう一度 BS", 3)
+            elif val in ("u", "j") and gs:
+                self.gsel = self.move(gs, self.gsel, -1 if val == "u" else 1)
+            return None
+        bs = self.buttons()
+        if val in ("ESC", "LEFT"):
+            self.group = None
+        elif val == "UP" and bs:
+            self.bsel = (self.bsel - 1) % len(bs)
+        elif val == "DOWN" and bs:
+            self.bsel = (self.bsel + 1) % len(bs)
+        elif val in ("ENTER", "SPACE") and bs:
+            self.send(bs[self.bsel])
+        elif val == "n" and bs:
+            b = bs[self.bsel]
+
+            def ren(name):
+                b["name"] = name
+                self.save()
+            self.ask_name("ボタンの名前", b["name"], ren)
+        elif val == "m" and bs and len(gs) > 1:
+            b = bs[self.bsel]
+            others = [i for i in range(len(gs)) if i != self.group]
+
+            def moved(k):
+                bs.remove(b)
+                gs[others[k]]["buttons"].append(b)
+                self.bsel = max(0, min(self.bsel, len(bs) - 1))
+                self.save()
+                self.app.say(f"移しました → {gs[others[k]]['name']}")
+            self.ask_pick(f"「{b['name']}」をどこへ?", [gs[i]["name"] for i in others], moved)
+        elif val == "BS" and bs:
+            b = bs[self.bsel]
+
+            def kill():
+                bs.remove(b)
+                self.bsel = max(0, min(self.bsel, len(bs) - 1))
+                self.save()
+                self.app.say(f"消しました: {b['name']}")
+            self.armed = kill
+            self.app.say(f"「{b['name']}」を消す? もう一度 BS", 3)
+        elif val in ("u", "j") and bs:
+            self.bsel = self.move(bs, self.bsel, -1 if val == "u" else 1)
+        return None
+
+    def move(self, arr, i, d):
+        j = i + d
+        if 0 <= j < len(arr):
+            arr[i], arr[j] = arr[j], arr[i]
+            self.save()
+            return j
+        return i
+
+    # ---------------------------------------------------------------- 描画
+    def rows(self, d, y0, items, sel, fn):
+        """items を1行13pxで並べる。fn(d, y, item, 選択中?)"""
+        rh = 13
+        n = max(1, (BY1 - y0) // rh)
+        first = max(0, sel - n + 1)
+        for i, it in enumerate(items[first:first + n]):
+            y = y0 + i * rh
+            if first + i == sel:
+                d.rectangle((2, y - 1, LCD_W - 3, y + rh - 2), fill=ACC_DIM)
+            fn(d, y, it, first + i == sel)
 
     def draw(self, img, d):
         app = self.app
-        if not self.dev:
-            for i, t in enumerate(["赤外線の受信機がまだ有効になっていません", "",
-                                   "1. sh install.sh --ir   (GPIO13 の受信を有効化)",
-                                   "2. sudo reboot", "3. もう一度ここを開く"]):
-                d.text((8, self.y0 + 6 + i * 16), t, fill=WARN if i == 0 else FG, font=app.font_s if i == 0 else app.font_t)
-            return
         if self.detail is not None:
             self.detail.draw(app, d, 4, self.y0, LCD_W - 4, BY1)
+        elif self.mode == "lib":
+            self.draw_lib(d)
+        else:
+            self.draw_rx(d)
+        if self.pick:
+            self.draw_pick(d)
+        if self.inp:
+            self.draw_inp(d)
+
+    def tabs(self, d, title, right=""):
+        app = self.app
+        x = 6
+        for m, t in (("rx", "受信"), ("lib", "ライブラリ")):
+            w = int(d.textlength(t, font=app.font_t)) + 12
+            on = m == self.mode
+            d.rounded_rectangle((x, self.y0, x + w, self.y0 + 13), 4, fill=ACC if on else None,
+                                outline=ACC if on else NA)
+            d.text((x + 6, self.y0), t, fill=(10, 10, 14) if on else SUB, font=app.font_t)
+            x += w + 4
+        app.fit(d, (x + 4, self.y0), title, LCD_W - x - 60, app.font_t, FG)
+        if right:
+            d.text((LCD_W - 8 - d.textlength(right, font=app.font_t), self.y0), right, fill=SUB, font=app.font_t)
+
+    def draw_rx(self, d):
+        app = self.app
+        if not self.dev:
+            self.tabs(d, "")
+            for i, t in enumerate(["赤外線の受信機がまだ有効になっていません", "",
+                                   "1. sh install.sh --ir   (GPIO13 の受信を有効化)",
+                                   "2. sudo reboot", "3. もう一度ここを開く   (TAB = ライブラリ)"]):
+                d.text((8, self.y0 + 20 + i * 15), t, fill=WARN if i == 0 else FG,
+                       font=app.font_s if i == 0 else app.font_t)
             return
-        d.rounded_rectangle((4, self.y0, LCD_W - 4, self.y0 + 38), 6, fill=(18, 21, 29), outline=(40, 46, 60))
+        self.tabs(d, "")
+        y = self.y0 + 17
+        d.rounded_rectangle((4, y, LCD_W - 4, y + 36), 6, fill=(18, 21, 29), outline=(40, 46, 60))
         if self.hist:
             e = self.hist[0]
             lit = time.time() - e["t"] < 0.4
-            d.text((12, self.y0 + 2), e["proto"], fill=ACC if lit else FG, font=app.font_bs)
-            if e["n"] > 1:
-                d.text((LCD_W - 50, self.y0 + 2), f"×{e['n']}", fill=YEL, font=app.font_bs)
-            app.fit(d, (12, self.y0 + 19), e["text"], LCD_W - 30, app.font_s, ACC)
+            d.text((12, y + 1), e["proto"], fill=ACC if lit else FG, font=app.font_bs)
+            tag = (f"{len(e['frames'])}ﾌﾚｰﾑ  " if len(e["frames"]) > 1 else "") + (f"×{e['n']}" if e["n"] > 1 else "")
+            if tag:
+                d.text((LCD_W - 12 - d.textlength(tag, font=app.font_bs), y + 1), tag, fill=YEL, font=app.font_bs)
+            app.fit(d, (12, y + 18), e["text"], LCD_W - 30, app.font_s, ACC)
         else:
-            d.text((12, self.y0 + 4), "リモコンを向けてボタンを押してね", fill=FG, font=app.font_s)
-            d.text((12, self.y0 + 21), f"受信: {self.dev}", fill=SUB, font=app.font_t)
-        y0 = self.y0 + 43
-        rh = 13
-        rows = (BY1 - y0) // rh
-        first = max(0, self.sel - rows + 1)
-        for i, e in enumerate(self.hist[first:first + rows]):
-            k = first + i
-            y = y0 + i * rh
-            if k == self.sel:
-                d.rectangle((2, y - 1, LCD_W - 3, y + rh - 2), fill=ACC_DIM)
+            d.text((12, y + 3), "リモコンを向けてボタンを押してね", fill=FG, font=app.font_s)
+            d.text((12, y + 20), f"受信: {self.dev}   覚えるときは S", fill=SUB, font=app.font_t)
+
+        def row(d, y, e, on):
             app.mtext(d, (6, y), time.strftime("%H:%M:%S", time.localtime(e["t0"])), SUB)
             d.text((64, y - 1), e["proto"], fill=FG, font=app.font_t)
-            app.fit(d, (112, y - 1), e["text"] + (f"  ×{e['n']}" if e["n"] > 1 else ""), LCD_W - 118,
-                    app.font_t, CYAN)
+            extra = (f"  [{len(e['frames'])}]" if len(e["frames"]) > 1 else "") + (f"  ×{e['n']}" if e["n"] > 1 else "")
+            app.fit(d, (112, y - 1), e["text"] + extra, LCD_W - 118, app.font_t, CYAN)
+        self.rows(d, y + 41, self.hist, self.sel, row)
+
+    def draw_lib(self, d):
+        app = self.app
+        gs = self.groups()
+        if self.group is None:
+            self.tabs(d, "グループ", f"{len(gs)}個")
+            if not gs:
+                for i, t in enumerate(["まだ何も覚えていません", "",
+                                       "1. TAB で受信に戻ってリモコンのボタンを押す",
+                                       "2. 一覧で選んで S → グループ → 名前",
+                                       "G でグループだけ先に作ることもできます"]):
+                    d.text((8, self.y0 + 20 + i * 15), t, fill=FG if i else WARN,
+                           font=app.font_s if i == 0 else app.font_t)
+                return
+
+            def row(d, y, g, on):
+                app.fit(d, (8, y - 1), g["name"], LCD_W - 70, app.font_t, FG if on else (200, 200, 210))
+                t = f"{len(g['buttons'])}個  ›"
+                d.text((LCD_W - 10 - d.textlength(t, font=app.font_t), y - 1), t, fill=SUB, font=app.font_t)
+            self.rows(d, self.y0 + 18, gs, self.gsel, row)
+            return
+        g = gs[self.group]
+        bs = g["buttons"]
+        self.tabs(d, f"‹ {g['name']}", f"{len(bs)}個")
+        if not bs:
+            d.text((8, self.y0 + 22), "ボタンがありません — 受信で S", fill=SUB, font=app.font_s)
+            return
+        now = time.time()
+
+        def row(d, y, b, on):
+            busy = self.sending and self.sending[0] == b["name"] and now < self.sending[1] + 0.3 and on
+            if busy:
+                d.rectangle((2, y - 1, LCD_W - 3, y + 11), fill=(70, 60, 20))
+            app.fit(d, (8, y - 1), b["name"], 150, app.font_t, YEL if busy else FG)
+            nf = len(b["frames"])
+            app.fit(d, (164, y - 1), b["proto"] + (f" ×{nf}" if nf > 1 else ""), LCD_W - 170, app.font_t, CYAN)
+        self.rows(d, self.y0 + 18, bs, self.bsel, row)
+
+    def box(self, d, y0, y1):
+        d.rounded_rectangle((14, y0, LCD_W - 14, y1), 7, fill=(12, 14, 20), outline=ACC, width=2)
+
+    def draw_pick(self, d):
+        app = self.app
+        p = self.pick
+        n = min(len(p["items"]), 6)
+        y0 = self.y0 + 6
+        self.box(d, y0, y0 + 22 + n * 13)
+        d.text((24, y0 + 4), p["title"], fill=ACC, font=app.font_bs)
+        first = max(0, p["sel"] - n + 1)
+        for i, t in enumerate(p["items"][first:first + n]):
+            y = y0 + 21 + i * 13
+            if first + i == p["sel"]:
+                d.rectangle((20, y - 1, LCD_W - 20, y + 11), fill=ACC_DIM)
+            app.fit(d, (26, y - 1), t, LCD_W - 52, app.font_t, YEL if t.startswith("+") else FG)
+
+    def draw_inp(self, d):
+        app = self.app
+        p = self.inp
+        y0 = self.y0 + 18
+        self.box(d, y0, y0 + 58)
+        d.text((24, y0 + 4), p["title"], fill=ACC, font=app.font_bs)
+        d.rectangle((22, y0 + 22, LCD_W - 22, y0 + 40), fill=(28, 32, 44))
+        app.fit(d, (26, y0 + 24), p["text"] + "_", LCD_W - 52, app.font_s, FG)
+        d.text((24, y0 + 43), "英数字 (Shift で大文字)  1〜24文字", fill=SUB, font=app.font_t)
 
 
 # ================================================================ 7 TEST (導通チェック)
@@ -2052,6 +2443,7 @@ class App:
                 if (dirty or toast_on) and now - last_draw > 0.12:
                     self.fb.show(self.frame())
                     last_draw, dirty = now, False
+                self.keys.text_mode = bool(self.view is not None and getattr(self.view, "typing", False))
                 for kind, val in self.keys.poll(0.05):
                     dirty = True
                     if self.view is not None:
@@ -2166,6 +2558,8 @@ def sim_detect():
 
 
 def run_sim(outdir):
+    import shutil
+    shutil.rmtree("/tmp/hexaprobe-sim", ignore_errors=True)
     B.list_serial_ports = lambda: [("ttyUSB0", "CP2102N USB to UART  10c4:ea60", "/dev/ttyUSB0"),
                                    ("Grove UART", "serial0 → ttyS0  (黄=CPZ の受信 白=送信: 相手の TX→黄 RX→白)", "/dev/serial0")]
     B.list_midi_sources = lambda: [("UMONE", "USB MIDI  midiC1D0", ("raw", "/dev/snd/midiC1D0")),
@@ -2191,8 +2585,16 @@ def run_sim(outdir):
               # I2C
               (0.2, C("5")), (0.6, S("13_i2c.png")), (1.2, S("14_i2c_new.png")), (0.1, A("ESC")),
               # IR
-              (0.2, C("6")), (2.0, S("15_ir.png")), (0.1, A("DOWN")), (0.1, A("DOWN")), (0.1, A("ENTER")),
-              (0.3, S("16_ir_raw.png")), (0.1, A("ESC")), (0.1, A("ESC")), (0.5, S("17_home_ir.png")),
+              (0.2, C("6")), (2.4, S("15_ir.png")), (0.1, A("ENTER")),
+              (0.3, S("16_ir_raw.png")), (0.1, A("ESC")),
+              (0.1, C("s")), (0.2, S("16a_ir_pick.png")), (0.1, A("ENTER")), (0.1, C("A")), (0.1, C("i")),
+              (0.1, C("r")), (0.2, S("16b_ir_group.png")), (0.1, A("ENTER")), (0.1, A("BS")), (0.1, A("BS")),
+              (0.1, A("BS")), (0.1, A("BS")), (0.1, A("BS")), (0.2, S("16c_ir_name.png")), (0.1, A("ENTER")),
+              (0.1, A("DOWN")), (0.1, C("s")), (0.1, A("ENTER")), (0.1, A("ENTER")),
+              (0.1, A("TAB")), (0.3, S("16d_ir_lib.png")), (0.1, A("ENTER")), (0.1, A("ENTER")),
+              (0.1, S("16e_ir_send.png")), (0.1, C("n")), (0.1, A("BS")), (0.1, C("O")), (0.1, C("N")),
+              (0.1, A("ENTER")), (0.6, S("16f_ir_renamed.png")),
+              (0.1, A("ESC")), (0.1, A("TAB")), (0.1, A("ESC")), (0.5, S("17_home_ir.png")),
               # TEST
               (0.1, A("RIGHT")), (0.3, S("18_home_test.png")), (0.1, A("ENTER")), (0.9, S("19_test_conn.png")),
               (2.9, S("20_test_glitch.png")), (0.1, C("t")), (0.4, S("21_test_break.png")), (0.1, A("ESC"))]

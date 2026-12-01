@@ -8,7 +8,7 @@ CardputerZero 用の「なんでも覗く」ﾂｰﾙ。ﾊﾆｶﾑのﾎｰﾑ
 ## はじめる
 ```sh
 cd ~/hexaprobe && sh install.sh          # sudo は付けない
-sh install.sh --ir                       # 赤外線の受信も使うなら (GPIO13、要再起動)
+sh install.sh --ir                       # 赤外線も使うなら (受信 GPIO13 / 送信 GPIO12、要再起動)
 sudo reboot                              # 初回だけ (ｱｲｺﾝと権限の反映)
 ```
 ﾗﾝﾁｬｰの「HEXA PROBE」から起動。ｺﾏﾝﾄﾞなら `hexaprobe`、準備状況だけ見るなら `hexaprobe --probe`。
@@ -21,7 +21,7 @@ sudo reboot                              # 初回だけ (ｱｲｺﾝと権限�
 | 3 | NFC | RC-S380 でｶｰﾄﾞ/ﾀｸﾞ。種類・ID・NDEF・ﾀﾞﾝﾌﾟ | ENTER 中身 |
 | 4 | MIDI | USB MIDI / Grove UART (Unit MIDI, 31250bps) のﾒｯｾｰｼﾞと鳴っている鍵盤 | T Clock も表示 |
 | 5 | I2C | I2C ﾊﾞｽのｽｷｬﾝ (2秒ごと)。ｱﾄﾞﾚｽに部品名の候補 | B 本体を記録 / G Grove を UART↔I2C / TAB ﾊﾞｽ |
-| 6 | IR | 赤外線ﾘﾓｺﾝ。NEC / 家製協 (AEHA) / SONY を解読、他は生ﾃﾞｰﾀ | ENTER 生ﾃﾞｰﾀ |
+| 6 | IR | 赤外線ﾘﾓｺﾝ。NEC / 家製協 (AEHA) / SONY を解読、他は生ﾃﾞｰﾀ。**覚えて送る** (ｸﾞﾙｰﾌﾟ・名前変更) | ENTER 生ﾃﾞｰﾀ S 覚える TAB ﾗｲﾌﾞﾗﾘ |
 | 7 | TEST | 導通ﾁｪｯｸ。G22 と GND の2本のﾃｽﾄ線がつながると鳴る。瞬断の長さ (ms) と10秒の波形 | T 導通で鳴る↔断線探し (離れたら鳴る) / S 音 |
 
 ### TEST の配線 (USB-C PWR 基板 v0.2 に足すだけ)
@@ -66,7 +66,9 @@ sudo reboot                              # 初回だけ (ｱｲｺﾝと権限�
   - NFC: `hp_nfc_helper.py` を nfcpy の python で別ﾌﾟﾛｾｽ実行 (JSON 1行ずつ)
   - MIDI: `/dev/snd/midiC*D*` (rawmidi) か `/dev/serial0` を自前でﾊﾟｰｽ (ﾗﾝﾆﾝｸﾞｽﾃｰﾀｽ/SysEx/ﾘｱﾙﾀｲﾑ)
   - I2C: `i2cdetect -y` (自動ﾓｰﾄﾞ) を定期実行。Grove 切替は `pinctrl set 4`
-  - IR: `/dev/lirc0` の mode2 (µs のﾊﾟﾙｽ列) を読んで解読
+  - IR: 受信できる lirc (CPZ は lirc1) の mode2 (µs のﾊﾟﾙｽ列) を読んで解読
+- IR 送信: 送信できる lirc (lirc0 = GPIO12) に覚えたﾊﾟﾙｽ列をそのまま書く (搬送波 38kHz、SONY は 40kHz)。
+  1回の押下で続けて来たﾌﾚｰﾑ (ﾀﾞｲｷﾝなどｴｱｺﾝは3枚) は間の空白ごと覚える。ﾗｲﾌﾞﾗﾘは `~/.config/hexaprobe/ir.json`
 - `hexaprobe --sim OUT` … PC 用。偽のﾃﾞｰﾀで全画面を PNG に保存
 - `hexaprobe --debug` … ﾃﾞﾊﾞｯｸﾞ ON で起動 (`~/.config/hexaprobe/debug` があっても ON)
 
@@ -81,5 +83,12 @@ sudo reboot                              # 初回だけ (ｱｲｺﾝと権限�
 ## 困った時
 - 画面が戻らない: `sudo pkill -CONT -f APPLaunch`
 - ﾛｸﾞ: `~/.local/share/hexaprobe/app.log`
-- `--ir` で GPIO13 をｶｰﾈﾙ (gpio-ir) が使うので、内蔵の **IR Chat は受信できなくなる** (使わないならﾗﾝﾁｬｰから外してOK)。IR Remote (送信 GPIO12) は影響なし
+- `--ir` で GPIO13 をｶｰﾈﾙ (gpio-ir) が使うので、内蔵の **IR Chat は受信できなくなる** (使わないならﾗﾝﾁｬｰから外してOK)。送信の `gpio-ir-tx,gpio_pin=12` は手元の公式ｲﾒｰｼﾞに最初から入っていた (無いときだけ追加)
 - 赤外線を元に戻す: `/boot/firmware/config.txt` の `dtoverlay=gpio-ir,gpio_pin=13` 行を消す (元は `.hexaprobe.bak`)
+
+### IR の覚える・送る
+- 受信画面でﾘﾓｺﾝを押す → 一覧で選んで **S** → ｸﾞﾙｰﾌﾟを選ぶ (or 新しいｸﾞﾙｰﾌﾟ) → 名前 → ENTER
+- **TAB** でﾗｲﾌﾞﾗﾘ。ｸﾞﾙｰﾌﾟ一覧: ENTER 開く / N 名前 / G 新規 / U・J 並べ替え / BS 2回で削除
+- ﾎﾞﾀﾝ一覧: ENTER (or SPACE) 送信 / N 名前 / M 別ｸﾞﾙｰﾌﾟへ / U・J 並べ替え / BS 2回で削除 / ESC 戻る
+- 名前は CPZ のｷｰﾎﾞｰﾄﾞで英数字 (Shift で大文字、- . _)。解読結果の日本語が初期値に入ることはある
+- 送信中は自分の光を拾わないよう受信を止めます
