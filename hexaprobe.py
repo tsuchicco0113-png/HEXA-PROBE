@@ -35,7 +35,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hp_backends as B  # noqa: E402
 
-VERSION = "0.2.14"
+VERSION = "0.2.15"
 LCD_W, LCD_H = 320, 170
 TOP_H, BOT_H = 18, 16
 BY0, BY1 = TOP_H + 2, LCD_H - BOT_H - 2          # 本文の上下
@@ -2657,9 +2657,11 @@ def probe():
         f = B.lirc_features(d)
         print(f"  {d}: " + ("読めない" if f is None else
               f"features=0x{f:08X} 受信={'○' if f & B.LIRC_CAN_REC_MODE2 else '×'} 送信={'○' if f & 0x2 else '×'}"))
+    if shutil.which("pinctrl"):
+        print("pinctrl get 12 13 (IR 送信/受信):", " | ".join(sh(["pinctrl", "get", "12,13"])[1].splitlines()))
     for cfg in ("/boot/firmware/config.txt", "/boot/config.txt"):
         if os.path.exists(cfg):
-            lines = [ln.strip() for ln in open(cfg) if "gpio-ir" in ln]
+            lines = [ln.strip() for ln in open(cfg) if "gpio-ir" in ln or "pwm" in ln]
             print(f"{cfg}: {lines or 'gpio-ir の行なし'}")
             break
     print("bluetoothctl:", sh(["bluetoothctl", "--version"])[1] if shutil.which("bluetoothctl") else "なし")

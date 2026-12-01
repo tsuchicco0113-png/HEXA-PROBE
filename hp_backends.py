@@ -758,7 +758,19 @@ def ir_tx_device():
 
 def ir_frames_ms(frames):
     """送信にかかる時間 (ms) の目安"""
-    return sum(sum(f["durs"]) / 1000 + (f.get("gap") or 0) for f in frames)
+    return sum(sum(f["durs"]) / 1000 + (f.get("gap") or 0) for f in ir_min_frames(frames))
+
+
+def ir_min_frames(frames):
+    """SONY は同じﾌﾚｰﾑを 45ms 周期で3回以上送らないと受け付けない機器が多い"""
+    if not frames:
+        return frames
+    key = decode_ir(frames[0]["durs"])[2]
+    if key and key[0] == "SONY" and len(frames) < 3:
+        f = frames[-1]
+        gap = max(10.0, 45 - sum(f["durs"]) / 1000)
+        frames = list(frames) + [{"gap": round(gap, 1), "durs": f["durs"]}] * (3 - len(frames))
+    return frames
 
 
 def ir_send(dev, frames, carrier=38000, clean=True):
@@ -770,6 +782,7 @@ def ir_send(dev, frames, carrier=38000, clean=True):
             fcntl.ioctl(fd, LIRC_SET_SEND_CARRIER, struct.pack("<I", int(carrier)))
         except OSError:
             pass                                    # 搬送波を変えられない送信機もある
+        frames = ir_min_frames(frames)
         for i, f in enumerate(frames):
             durs = [max(1, int(v)) for v in (clean_ir(f["durs"]) if clean else f["durs"])]
             if len(durs) % 2 == 0:
@@ -792,6 +805,7 @@ class IrReader(Worker):
     def run(self):
         frame, last = [], time.time()
         self.gap = None                # 今組み立て中のフレームの前の空白 (µs)。None = 押し始め
+        ended = None                   # ﾀｲﾑｱｳﾄで切れた時の (時刻, その時点の空白µs) → 次のﾊﾟﾙｽまでの空白を時計で測る
         buf = b""
         while not self.stop_ev.is_set():
             r, _, _ = select.select([self.fd], [], [], 0.04)
@@ -800,7 +814,7 @@ class IrReader(Worker):
                 if frame and now - last > 0.08:
                     self.flush(frame)
                     frame = []
-                    self.gap = None
+                    self.gap, ended = None, (last, 0)
                 continue
             try:
                 buf += os.read(self.fd, 4096)
@@ -815,6 +829,10 @@ class IrReader(Worker):
             for (v,) in struct.iter_unpack("<I", buf[:n * 4]):
                 typ, val = v & 0xFF000000, v & 0x00FFFFFF
                 if typ == LIRC_PULSE:
+                    if not frame and ended:           # ﾀｲﾑｱｳﾄ後の次のﾌﾚｰﾑ: 空白 = ﾀｲﾑｱｳﾄまで + その後の時間
+                        g = ended[1] + (now - ended[0]) * 1e6
+                        self.gap = int(max(self.GAP, g)) if g < 200000 else None
+                        ended = None
                     if len(frame) % 2 == 1:           # パルスが続いた → まとめる
                         frame[-1] += val
                     else:
@@ -825,7 +843,7 @@ class IrReader(Worker):
                         continue
                     if val >= self.GAP:
                         self.flush(frame)
-                        frame = []
+                        frame, ended = [], None
                         self.gap = val if val < 200000 else None     # 次のフレームまでの空白
                     elif len(frame) % 2 == 1:
                         frame.append(val)
@@ -834,7 +852,7 @@ class IrReader(Worker):
                 elif typ in (LIRC_TIMEOUT, LIRC_OVERFLOW) and frame:
                     self.flush(frame)
                     frame = []
-                    self.gap = None
+                    self.gap, ended = None, (now, val if typ == LIRC_TIMEOUT else 0)
             buf = buf[n * 4:]
 
     def flush(self, frame):
