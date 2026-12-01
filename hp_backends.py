@@ -761,7 +761,7 @@ def ir_frames_ms(frames):
     return sum(sum(f["durs"]) / 1000 + (f.get("gap") or 0) for f in frames)
 
 
-def ir_send(dev, frames, carrier=38000):
+def ir_send(dev, frames, carrier=38000, clean=True):
     """覚えた信号をそのまま出す。frames = [{"gap": 前のフレームからの空白 ms, "durs": [µs...]}]
     gpio-ir-tx は write() が送り終わるまで戻らない"""
     fd = os.open(dev, os.O_WRONLY)
@@ -771,7 +771,7 @@ def ir_send(dev, frames, carrier=38000):
         except OSError:
             pass                                    # 搬送波を変えられない送信機もある
         for i, f in enumerate(frames):
-            durs = [max(1, int(v)) for v in f["durs"]]
+            durs = [max(1, int(v)) for v in (clean_ir(f["durs"]) if clean else f["durs"])]
             if len(durs) % 2 == 0:
                 durs = durs[:-1]                    # パルスで終わる (奇数個) 決まり
             if i:
@@ -906,6 +906,37 @@ def decode_ir(d):
     if 2400 <= p0 <= 5200 and _near(s0, p0, 0.3) and n <= 5:
         return "家製協", "リピート", ("AEHA", "rep")
     return "不明", f"パルス{(n + 1) // 2}個  先頭 {p0}/{s0}µs", ("RAW", n // 4, p0 // 500, s0 // 500)
+
+
+def clean_ir(d):
+    """受光部で崩れた長さ (後半でﾏｰｸが 470→270µs に細る等) を、解読できた方式の正しい長さで作り直す。
+    1ﾋﾞｯﾄの周期 (ﾏｰｸ+ｽﾍﾟｰｽ) で 0/1 を決めるので、ﾏｰｸが細っても読み違えない。解読できなければそのまま"""
+    proto, _, key = decode_ir(d)
+    if not key:
+        return list(d)
+    if key[0] == "NEC":
+        if key[1] == "rep":
+            return [9000, 2250, 560]
+        t, out, zero, one = 560, [9000, 4500], 560, 1690
+    elif key[0] == "AEHA":
+        if key[1] == "rep":
+            return list(d)
+        t = int(min(500, max(350, round(d[0] / 8))))
+        out, zero, one = [8 * t, 4 * t], t, 3 * t
+    elif key[0] == "SONY":
+        out = [2400, 600]
+        for i in range(2, len(d) - 1, 2):
+            out += [1200 if d[i] > 900 else 600, 600]
+        return out + [1200 if d[-1] > 900 else 600]
+    else:
+        return list(d)
+    th = t + (zero + one) / 2
+    for i in range(2, len(d) - 1, 2):
+        p, sp = d[i], d[i + 1]
+        if not _near(p, t, 0.6) or sp > one * 1.6:
+            break
+        out += [t, one if p + sp > th else zero]
+    return out + [t]
 
 
 # ================================================================ TEST (導通チェック: G22 ⇔ GND)

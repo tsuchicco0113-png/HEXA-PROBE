@@ -35,7 +35,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hp_backends as B  # noqa: E402
 
-VERSION = "0.2.13"
+VERSION = "0.2.14"
 LCD_W, LCD_H = 320, 170
 TOP_H, BOT_H = 18, 16
 BY0, BY1 = TOP_H + 2, LCD_H - BOT_H - 2          # 本文の上下
@@ -1459,6 +1459,8 @@ class IrView(View):
         self.armed = None         # 削除の確認 (もう一度 BS)
         self.sending = None       # (名前, 終わる時刻)
         self.mute = 0.0           # 自分の送信を受信しないように
+        self.echo = 0             # 送信中に受光部が拾った自分の光 (LED が光った証拠)
+        self.tx_res = None        # 送信ｽﾚｯﾄﾞの結果 ("ok", ms) / ("err", 文)
 
     @property
     def typing(self):
@@ -1527,6 +1529,17 @@ class IrView(View):
 
     def tick(self):
         dirty = bool(self.sending and time.time() < self.sending[1] + 0.5)
+        res = self.tx_res
+        if res and time.time() > self.mute:       # 送り終わった → 結果を出す
+            self.tx_res = None
+            dirty = True
+            if res[0] == "err":
+                self.app.say(res[1], 5)
+            else:
+                seen = f"自分の光も受光部で {self.echo} 回見えた (LED OK)" if self.echo else \
+                    "受光部では自分の光が見えず"
+                self.app.say(f"送りました {res[1]:.0f}ms — {seen}", 4)
+            self.log(f"送信結果 {res}  こだま {self.echo}")
         if not self.worker:
             return dirty
         for ev in self.worker.events():
@@ -1537,7 +1550,9 @@ class IrView(View):
             if ev[0] != "frame":
                 continue
             durs, now = ev[1], time.time()
-            if now < self.mute:                   # 自分の送信のこだま
+            if now < self.mute:                   # 自分の送信のこだま → 数えるだけ (LED が光った証拠)
+                self.echo += 1
+                self.log(f"  (自分の光) {B.decode_ir(durs)[0]}  {len(durs)}区間")
                 continue
             gap = ev[3] if len(ev) > 3 else None
             proto, text, key = B.decode_ir(durs)
@@ -1657,14 +1672,19 @@ class IrView(View):
         self.sending = (b["name"], now + dur)
         self.mute = now + dur + 0.3
         self.log(f"送信 {b['name']}  {b['proto']}  {len(b['frames'])}フレーム")
+        self.echo = 0
         if self.app.sim:
+            self.tx_res = ("ok", dur * 1000)
             return
 
         def run():
+            t0 = time.time()
             try:
                 B.ir_send(self.tx, b["frames"], b.get("carrier", 38000))
+                self.tx_res = ("ok", (time.time() - t0) * 1000)
             except OSError as e:
-                self.app.say(f"送れません: {e.strerror or e}", 4)
+                self.tx_res = ("err", f"送れません ({self.tx}): {e.strerror or e}")
+            self.mute = max(self.mute, time.time() + 0.3)
         threading.Thread(target=run, daemon=True).start()
 
     # ---------------------------------------------------------------- キー
